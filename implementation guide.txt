@@ -20,9 +20,14 @@ Pipeline (all in src/):
                 child chunks (~120 tokens). Tables/formulas never split.
                 Each chunk stores its paper `title`; contextualize(chunk)
                 returns title + text.
-  indexer.py    FAISS (e5-base-v2 embeddings of contextualize(chunk)),
-                BM25 (same text), corpus centroid, meta.json (records the
-                embedding model).
+  indexer.py    e5-base-v2 embeddings of contextualize(chunk) into the Qdrant
+                vector database (data/index/qdrant, only new/changed chunks)
+                plus a FAISS copy, corpus centroid, meta.json (records the
+                embedding model). BM25 is built over the same text at load.
+  vector_store.py  Qdrant (default) and FAISS stores; VECTOR_BACKEND picks.
+  check_vector_db.py  read-only health check of the vector database
+                (`python -m src.check_vector_db`, --deep, --report); exit 1
+                on a failed check. Run it after every `python -m src.indexer`.
   retrievers.py vector / BM25 / hybrid (RRF) search, cross-encoder rerank
                 (bge-reranker-base, scores raw child text), child -> parent.
   router.py     regex router: direct / keyword / hybrid.
@@ -95,6 +100,8 @@ ENVIRONMENT GOTCHAS (each of these has already cost time)
     on CPU), and delete eval/generation/hits_*.pkl (cached retrieval).
   - The retriever refuses to load an index built with a different
     EMBED_MODEL (meta.json). That is intentional.
+  - The embedded vector database locks data/index/qdrant: close the app
+    before running the indexer or an eval (or use a server, QDRANT_URL).
   - Changing the embedding model invalidates VECTOR_MIN_SIM and
     CENTROID_MIN_SIM; changing reranker input invalidates RERANK_MIN_PROB.
   - Full test suite: `pytest tests --ignore=tests/test_llm.py` (~2.5 min,

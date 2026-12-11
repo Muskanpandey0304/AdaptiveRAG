@@ -233,7 +233,7 @@ def test_query_is_embedded_once_across_vector_search_and_centroid_check(retrieve
         return real_encode(*args, **kwargs)
 
     monkeypatch.setattr(retriever.embed_model, "encode", counting_encode)
-    monkeypatch.setattr(retriever, "centroid", np.ones(retriever.faiss_index.d, dtype="float32"))
+    monkeypatch.setattr(retriever, "centroid", np.ones(retriever.centroid.shape[0], dtype="float32"))
     retriever.vector_search("How do I validate a request body?", 3)
     retriever.centroid_similarity("How do I validate a request body?")
     assert len(calls) == 1

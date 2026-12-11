@@ -27,10 +27,10 @@ from src.router import is_factoid_question, route
 LOG_PATH = Path("logs/queries.jsonl")
 NOT_FOUND_TEXT = "Not found in the documents."
 
-# Lazily constructed: building a Retriever needs real chunks.json/
-# faiss.index/bm25.pkl on disk, which shouldn't be required just to import
-# this module (e.g. to test the "direct" route, which never touches
-# retrieval at all).
+# Lazily constructed: building a Retriever needs chunks.json and a built
+# vector index on disk, which shouldn't be required just to import this
+# module (e.g. to test the "direct" route, which never touches retrieval
+# at all).
 _retriever: Retriever | None = None
 
 

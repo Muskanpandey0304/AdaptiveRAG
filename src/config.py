@@ -115,6 +115,22 @@ RERANK_MODEL = "BAAI/bge-reranker-base"
 # and held-out 0.926 -> 0.963 (DECISIONS.md). RERANK_MIN_PROB was not changed.
 RERANK_WITH_TITLE: bool = os.getenv("RERANK_WITH_TITLE", "1") == "1"
 
+# --- Vector database -----------------------------------------------------------
+
+# Where chunk vectors are stored and searched. "qdrant" (default) is a vector
+# database that adds and removes chunks individually; "faiss" is one flat index
+# file, rebuilt as a whole. Both do exact cosine search, so scores and the
+# thresholds below do not depend on the choice (chunks with identical vectors,
+# mostly duplicated passages, can come back in a different order). See
+# src/vector_store.py.
+VECTOR_BACKEND: str = os.getenv("VECTOR_BACKEND", "qdrant")
+
+# Empty (default): Qdrant runs inside this process from data/index/qdrant. No
+# server to install, but only one process can have the folder open at a time.
+# Set to a server's address (e.g. http://localhost:6333) to share one.
+QDRANT_URL: str = os.getenv("QDRANT_URL", "")
+QDRANT_COLLECTION: str = os.getenv("QDRANT_COLLECTION", "chunks")
+
 # --- Chunking ----------------------------------------------------------------
 
 # Target chunk size in (approximate) tokens, and overlap between consecutive

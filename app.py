@@ -19,6 +19,7 @@ import streamlit as st
 
 from src.ingest import MD_DIR
 from src.pipeline import ask
+from src.vector_store import VectorStoreError
 
 MAX_IMAGES_PER_CHUNK = 2
 
@@ -40,6 +41,9 @@ if submitted and query.strip():
         except FileNotFoundError:
             st.session_state.pop("result", None)
             st.error("The search index is missing. Run `python -m src.ingest` then `python -m src.indexer`.")
+        except VectorStoreError as error:  # out of date, or open in another process
+            st.session_state.pop("result", None)
+            st.error(str(error))
         except (ConnectionError, httpx.HTTPError):
             st.session_state.pop("result", None)
             st.error("Could not reach Ollama. Start it (`ollama serve`) and try again.")

@@ -1,6 +1,11 @@
-"""Build the FAISS vector index and BM25 index from data/index/chunks.json.
+"""Build the search indexes from data/index/chunks.json.
 
 Run as a script (`python -m src.indexer`) after `python -m src.ingest`.
+
+The vectors go into the vector database (Qdrant, in data/index/qdrant): only
+new or changed chunks are embedded, and removed ones are deleted. A flat FAISS
+file with the same vectors is written next to it, so VECTOR_BACKEND=faiss works
+without embedding again. BM25 is rebuilt from chunks.json when a Retriever loads.
 """
 
 import hashlib
@@ -13,10 +18,21 @@ import numpy as np
 from rank_bm25 import BM25Okapi
 from sentence_transformers import SentenceTransformer
 
-from src.config import CHILD_OVERLAP, CHILD_TOKENS, CHUNK_OVERLAP, CHUNK_TOKENS, DOC_PREFIX, EMBED_DEVICE, EMBED_MODEL
+from src.config import (
+    CHILD_OVERLAP,
+    CHILD_TOKENS,
+    CHUNK_OVERLAP,
+    CHUNK_TOKENS,
+    DOC_PREFIX,
+    EMBED_DEVICE,
+    EMBED_MODEL,
+    VECTOR_BACKEND,
+)
 from src.ingest import contextualize
+from src.vector_store import QdrantStore, point_ids
 
 CHUNKS_PATH = Path("data/index/chunks.json")
+QDRANT_PATH = Path("data/index/qdrant")  # the vector database (embedded mode)
 FAISS_PATH = Path("data/index/faiss.index")
 CENTROID_PATH = Path("data/index/centroid.npy")
 META_PATH = Path("data/index/meta.json")  # what built the index (model, chunks hash, chunker settings)
@@ -34,24 +50,66 @@ def tokenize(text: str) -> list[str]:
     return _TOKEN_RE.findall(text.lower())
 
 
-def build_vector_index(chunks: list[dict]) -> faiss.Index:
-    """Embed chunk texts and build a FAISS inner-product index over them.
+def embed_passages(model: SentenceTransformer, chunks: list[dict], show_progress: bool = False) -> np.ndarray:
+    """One unit-length vector per chunk.
 
     The query-side prefix is never used here -- these are passages (BGE's
     asymmetric prefix only applies to queries); DOC_PREFIX is the model's
     passage template, empty for BGE and "passage: " for E5. Embeddings are
-    L2-normalized, which makes inner product equivalent to cosine
-    similarity, so a plain IndexFlatIP can be used instead of a slower
-    similarity computation.
+    L2-normalized, which makes inner product equivalent to cosine similarity.
     """
-    model = SentenceTransformer(EMBED_MODEL, device=EMBED_DEVICE)
     texts = [DOC_PREFIX + contextualize(chunk) for chunk in chunks]
-    embeddings = model.encode(texts, normalize_embeddings=True, batch_size=32, show_progress_bar=True)
-    embeddings = np.asarray(embeddings, dtype="float32")
+    embeddings = model.encode(texts, normalize_embeddings=True, batch_size=32, show_progress_bar=show_progress)
+    return np.asarray(embeddings, dtype="float32")
 
-    index = faiss.IndexFlatIP(embeddings.shape[1])
-    index.add(embeddings)
+
+def faiss_from_vectors(vectors: np.ndarray) -> faiss.Index:
+    """A flat inner-product index over already normalized vectors, in order."""
+    index = faiss.IndexFlatIP(vectors.shape[1])
+    index.add(vectors)
     return index
+
+
+def build_vector_index(chunks: list[dict]) -> faiss.Index:
+    """Embed every chunk and build a FAISS inner-product index over them."""
+    model = SentenceTransformer(EMBED_MODEL, device=EMBED_DEVICE)
+    return faiss_from_vectors(embed_passages(model, chunks, show_progress=True))
+
+
+def reusable_vectors(chunks_path: Path, faiss_path: Path, meta_path: Path) -> np.ndarray | None:
+    """The vectors of an existing FAISS index, if it was built from exactly these
+    chunks with this model, else None. Lets an index built before the vector
+    database be loaded into it without embedding everything again."""
+    if not (Path(faiss_path).exists() and Path(meta_path).exists()):
+        return None
+    meta = json.loads(Path(meta_path).read_text(encoding="utf-8"))
+    if meta.get("embed_model") != EMBED_MODEL or meta.get("chunks_sha256") != chunks_fingerprint(chunks_path):
+        return None
+    index = faiss.read_index(str(faiss_path))
+    if index.ntotal != meta.get("n_chunks"):
+        return None
+    return index.reconstruct_n(0, index.ntotal)
+
+
+def update_vector_database(chunks: list[dict], reuse: np.ndarray | None = None) -> np.ndarray:
+    """Bring the vector database up to date with `chunks`; return all vectors in
+    chunk order. `reuse` holds ready-made vectors for these chunks, if any."""
+    store = QdrantStore(QDRANT_PATH)
+    ids = point_ids(chunks, EMBED_MODEL, DOC_PREFIX)
+    model: SentenceTransformer | None = None
+
+    def embed(positions: list[int]) -> np.ndarray:
+        nonlocal model
+        if reuse is not None:
+            return reuse[positions]
+        if model is None:  # loaded only if there is something new to embed
+            model = SentenceTransformer(EMBED_MODEL, device=EMBED_DEVICE)
+        return embed_passages(model, [chunks[i] for i in positions])
+
+    added, removed = store.sync(chunks, ids, embed)
+    source = " (vectors copied from the existing FAISS index)" if reuse is not None and added else ""
+    print(f"Vector database: {added} added{source}, {removed} removed, {len(ids) - added} unchanged")
+    return store.vectors(ids)
 
 
 def chunks_fingerprint(chunks_path: Path) -> str:
@@ -85,7 +143,9 @@ def compute_centroid(vector_index: faiss.Index) -> np.ndarray:
 
 
 def main() -> None:
-    """CLI entry point: build and save both indexes from chunks.json."""
+    """CLI entry point: bring the indexes up to date with chunks.json."""
+    if VECTOR_BACKEND not in ("qdrant", "faiss"):
+        raise SystemExit(f"VECTOR_BACKEND must be 'qdrant' or 'faiss', not {VECTOR_BACKEND!r}.")
     if not CHUNKS_PATH.exists():
         print(f"{CHUNKS_PATH} not found. Run `python -m src.ingest` first.")
         return
@@ -96,7 +156,11 @@ def main() -> None:
         print(f"{CHUNKS_PATH} is empty. Add PDFs to data/raw/ and re-run ingest.")
         return
 
-    vector_index = build_vector_index(chunks)
+    if VECTOR_BACKEND == "qdrant":
+        reuse = reusable_vectors(CHUNKS_PATH, FAISS_PATH, META_PATH)
+        vector_index = faiss_from_vectors(update_vector_database(chunks, reuse))
+    else:
+        vector_index = build_vector_index(chunks)
     faiss.write_index(vector_index, str(FAISS_PATH))
 
     centroid = compute_centroid(vector_index)
@@ -105,6 +169,7 @@ def main() -> None:
     # BM25 is not saved: unpickling is fragile across rank_bm25 versions and unsafe
     # for a file from elsewhere, and rebuilding from chunks.json takes about a second.
     meta = {
+        "backend": VECTOR_BACKEND,
         "embed_model": EMBED_MODEL,
         "n_chunks": len(chunks),
         "chunks_sha256": chunks_fingerprint(CHUNKS_PATH),
@@ -113,7 +178,8 @@ def main() -> None:
     }
     META_PATH.write_text(json.dumps(meta, indent=1), encoding="utf-8")
 
-    print(f"Indexed {len(chunks)} chunks -> {FAISS_PATH}, {CENTROID_PATH}, {META_PATH}")
+    stores = f"{QDRANT_PATH}, {FAISS_PATH}" if VECTOR_BACKEND == "qdrant" else f"{FAISS_PATH}"
+    print(f"Indexed {len(chunks)} chunks -> {stores}, {CENTROID_PATH}, {META_PATH}")
 
 
 if __name__ == "__main__":

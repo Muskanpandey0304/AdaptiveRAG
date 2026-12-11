@@ -14,8 +14,8 @@ arithmetic, "who are you") skip retrieval entirely, exact-lookup-shaped queries 
 paths, quoted phrases) try BM25 first, and everything else goes through hybrid (BM25 + vector) search fused with
 Reciprocal Rank Fusion, with a cross-encoder reranking pass. A confidence threshold on the retrieval side makes the
 pipeline refuse instead of guess when nothing relevant was actually found. Papers are converted to Markdown with
-`docling`, split into small chunks that are searched and larger parent chunks that the model reads, and indexed with
-`sentence-transformers`, `faiss-cpu` and `rank_bm25`.
+`docling`, split into small chunks that are searched and larger parent chunks that the model reads, embedded with
+`sentence-transformers` and stored in the Qdrant vector database, with `rank_bm25` for keyword search.
 
 **What this repo is good for:** seeing a complete RAG pipeline with honest measurements (confidence intervals, held-out
 questions, an outside benchmark, and a record of what was tried and did not work in `DECISIONS.md`), not a
@@ -91,6 +91,28 @@ not just the final 5.
 to the same "Not found in the documents." message, so a confidence miss
 and a model-side miss look identical to the caller.
 
+## Vector database
+
+Chunk vectors are stored in [Qdrant](https://qdrant.tech), run embedded: it is a Python package that keeps the
+database in `data/index/qdrant/`, so there is no server to install. Each chunk is one point holding its vector,
+source, page, title and text. The code is in `src/vector_store.py`.
+
+- **Updating:** after adding or removing PDFs, run `python -m src.ingest` then `python -m src.indexer`. Only new or
+  changed chunks are embedded and removed ones are deleted, so adding one paper does not re-embed the others.
+- **Staleness:** the retriever refuses a database that does not hold exactly the chunks in `chunks.json`.
+- **One process at a time:** the embedded database locks its folder, so close the app before running the indexer or an
+  eval. To share it between processes, run a Qdrant server and set `QDRANT_URL` (not tested against a live server).
+- **Size:** the embedded mode is meant for small collections; Qdrant recommends a server above 20,000 chunks.
+- **FAISS:** the indexer also writes `faiss.index` from the same vectors, and `VECTOR_BACKEND=faiss` searches that
+  instead. Both search exactly (cosine over every chunk), so scores and results are the same, apart from the order of
+  chunks that have identical vectors (mostly duplicated passages). Measured on this corpus, the retrieval evaluation
+  gives identical numbers either way.
+- **Checking:** `python -m src.check_vector_db` confirms that the database holds exactly the chunks in `chunks.json`,
+  with the right text and unit-length vectors, that search finds every chunk, and that `faiss.index`, the centroid
+  and `meta.json` agree with it. `--deep` also embeds a sample of chunks again and re-runs the evaluation questions;
+  `--report` writes the results to `eval/results_vector_db.md` (git ignores it, like the other results files). Run it
+  after every index update.
+
 ## Setup
 
 ```bash
@@ -129,8 +151,9 @@ ollama pull llama3.2:3b
 python -m src.ingest            # writes data/md/*.md, data/index/parents.json, chunks.json (children)
 python -m src.convert           # (optional) just the PDF -> Markdown step
 
-# 2. Build the FAISS vector index and BM25 index over the child chunks
-python -m src.indexer           # writes data/index/faiss.index, centroid.npy, meta.json (BM25 is rebuilt at load)
+# 2. Embed new or changed child chunks into the vector database (close the app first)
+python -m src.indexer           # writes data/index/qdrant/, faiss.index, centroid.npy, meta.json (BM25 is rebuilt at load)
+python -m src.check_vector_db   # (optional) is the database complete and searchable? --deep also re-runs the questions
 
 # 3. Run the test suite
 pytest -v

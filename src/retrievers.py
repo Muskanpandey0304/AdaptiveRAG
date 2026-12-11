@@ -4,12 +4,12 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import faiss
 import numpy as np
 from sentence_transformers import CrossEncoder, SentenceTransformer
 
 from src.config import (
     CANDIDATES_K,
+    DOC_PREFIX,
     EMBED_DEVICE,
     EMBED_MODEL,
     QUERY_PREFIX,
@@ -18,17 +18,20 @@ from src.config import (
     RRF_K,
     SENTENCE_TOP_N,
     SENTENCE_WINDOW,
+    VECTOR_BACKEND,
 )
 from src.indexer import (
     CENTROID_PATH,
     CHUNKS_PATH,
     FAISS_PATH,
     META_PATH,
+    QDRANT_PATH,
     build_bm25_index,
     chunks_fingerprint,
     tokenize,
 )
 from src.ingest import _split_sentences, contextualize
+from src.vector_store import FaissStore, QdrantStore, VectorStoreError, point_ids
 
 
 @dataclass
@@ -61,8 +64,11 @@ class Retriever:
     """Loads chunks and both indexes once, then serves all search methods.
 
     Relies on the invariant from src/ingest.py that chunk ids are exactly
-    0..len(chunks)-1 in list order, which is also the order both indexes
-    were built in -- so a chunk's id doubles as its position in both.
+    0..len(chunks)-1 in list order: a chunk's id doubles as its position in
+    the BM25 index, and the vector store answers with the same positions.
+
+    Vectors are searched in the vector database (see src/vector_store.py),
+    or in a FAISS file if `faiss_path` is given or VECTOR_BACKEND="faiss".
 
     Parent-child: the indexes are built over small *child* chunks (each
     carries a `parent_id`); `to_parents` swaps retrieved children for their
@@ -74,10 +80,12 @@ class Retriever:
     def __init__(
         self,
         chunks_path: Path = CHUNKS_PATH,
-        faiss_path: Path = FAISS_PATH,
+        faiss_path: Path | None = None,
         centroid_path: Path = CENTROID_PATH,
         parents_path: Path | None = None,
         meta_path: Path | None = None,
+        backend: str | None = None,
+        qdrant_path: Path | None = None,
     ) -> None:
         # An index built with one embedding model queried with another returns
         # plausible-looking nonsense, so fail loudly instead. Derived from
@@ -88,12 +96,12 @@ class Retriever:
             built_with = meta["embed_model"]
             built_from = meta.get("chunks_sha256")  # absent in indexes built before this check
             if built_from and built_from != chunks_fingerprint(chunks_path):
-                raise RuntimeError(
+                raise VectorStoreError(
                     f"{chunks_path} changed since the index was built, so the vector index no longer "
                     "matches its chunks. Re-run `python -m src.indexer`."
                 )
             if built_with != EMBED_MODEL:
-                raise RuntimeError(
+                raise VectorStoreError(
                     f"Index was built with {built_with!r} but EMBED_MODEL is {EMBED_MODEL!r}. "
                     "Re-run `python -m src.indexer`, or set EMBED_MODEL to match the index."
                 )
@@ -106,7 +114,18 @@ class Retriever:
         if parents_path.exists():
             with open(parents_path, encoding="utf-8") as f:
                 self.parents = json.load(f)
-        self.faiss_index = faiss.read_index(str(faiss_path))
+        # Naming a faiss_path means "search that file": the tests and the PeerQA
+        # benchmark build their own FAISS indexes.
+        backend = backend or ("faiss" if faiss_path else VECTOR_BACKEND)
+        self.store: FaissStore | QdrantStore
+        if backend == "faiss":
+            self.store = FaissStore(faiss_path or FAISS_PATH)
+        elif backend == "qdrant":
+            # Next to chunks.json, like parents.json and for the same reason.
+            self.store = QdrantStore(qdrant_path or Path(chunks_path).with_name(QDRANT_PATH.name))
+            self.store.attach(point_ids(self.chunks, EMBED_MODEL, DOC_PREFIX))
+        else:
+            raise ValueError(f"VECTOR_BACKEND must be 'qdrant' or 'faiss', not {backend!r}.")
         self.bm25_index = build_bm25_index(self.chunks)
 
         # Optional: indexes built before this feature existed won't have
@@ -148,21 +167,12 @@ class Retriever:
         return vector
 
     def vector_search(self, query: str, k: int) -> list[Hit]:
-        """Embed `query` with the BGE query prefix and search FAISS.
+        """Embed `query` and return the k most similar chunks, best first.
 
-        FAISS's IndexFlatIP already returns results sorted best-first
-        (highest inner product = most similar, since embeddings are
-        normalized so inner product equals cosine similarity).
+        Scores are cosine similarities, whichever store is searched.
         """
-        query_vec = self._query_vector(query)[None, :]  # FAISS wants a 2-D batch
-        scores, indices = self.faiss_index.search(query_vec, k)
-
-        hits = []
-        for score, idx in zip(scores[0], indices[0]):
-            if idx == -1:  # FAISS pads with -1 if k exceeds the index size
-                continue
-            hits.append(Hit(chunk_id=int(idx), score=float(score), chunk=self.chunks[idx]))
-        return hits
+        found = self.store.search(self._query_vector(query), k)
+        return [Hit(chunk_id=i, score=score, chunk=self.chunks[i]) for i, score in found]
 
     def centroid_similarity(self, query: str) -> float:
         """Cosine similarity between `query` and the corpus's overall
